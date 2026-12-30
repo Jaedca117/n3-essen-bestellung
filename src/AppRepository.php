@@ -31,22 +31,42 @@ final class AppRepository
         return (bool) $stmt->fetchColumn();
     }
 
-    private function columnDataType(string $table, string $column): ?string
+    private function migrateOrderColumns(): void
     {
         $stmt = $this->pdo->prepare(
-            'SELECT DATA_TYPE
+            'SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, IS_NULLABLE
              FROM information_schema.COLUMNS
              WHERE TABLE_SCHEMA = DATABASE()
-               AND TABLE_NAME = :table
-               AND COLUMN_NAME = :column
-             LIMIT 1'
+               AND TABLE_NAME = :table'
         );
-        $stmt->execute([
-            ':table' => $this->prefix . $table,
-            ':column' => $column,
-        ]);
-        $value = $stmt->fetchColumn();
-        return $value !== false ? strtolower((string) $value) : null;
+        $stmt->execute([':table' => $this->prefix . 'orders']);
+        $columns = array_column($stmt->fetchAll(), null, 'COLUMN_NAME');
+        $changes = [];
+
+        if (!isset($columns['dish_size'])) {
+            $changes[] = "ADD COLUMN dish_size VARCHAR(40) NOT NULL DEFAULT '' AFTER dish_name";
+        } elseif ($columns['dish_size']['DATA_TYPE'] === 'enum') {
+            $changes[] = "MODIFY COLUMN dish_size VARCHAR(40) NOT NULL DEFAULT ''";
+        }
+        if (!isset($columns['created_by_token'])) {
+            $changes[] = "ADD COLUMN created_by_token VARCHAR(64) NOT NULL DEFAULT '' AFTER id";
+            $changes[] = 'ADD KEY idx_created_by_token (created_by_token)';
+        }
+        if (!isset($columns['is_paid'])) {
+            $changes[] = 'ADD COLUMN is_paid TINYINT(1) NOT NULL DEFAULT 0 AFTER payment_method';
+        }
+
+        // Alte Kennungen und UNIQUE-Indizes erhalten. Mehrere neue Bestellungen dürfen NULL haben.
+        foreach (['public_id', 'edit_token'] as $name) {
+            $column = $columns[$name] ?? null;
+            if ($column && $column['DATA_TYPE'] === 'varchar' && $column['IS_NULLABLE'] === 'NO') {
+                $length = (int) $column['CHARACTER_MAXIMUM_LENGTH'];
+                $changes[] = "MODIFY COLUMN $name VARCHAR($length) NULL DEFAULT NULL";
+            }
+        }
+        if ($changes) {
+            $this->pdo->exec('ALTER TABLE ' . $this->t('orders') . ' ' . implode(', ', $changes));
+        }
     }
 
     private function indexExists(string $table, string $indexName): bool
@@ -74,7 +94,6 @@ final class AppRepository
         }
 
         $sql = (string) file_get_contents($schemaPath);
-        $sql = str_replace('`n3_essen_', '`' . $this->prefix, $sql);
         $sql = str_replace('n3_essen_', $this->prefix, $sql);
         $sql = preg_replace('/^\s*--.*$/m', '', $sql) ?? $sql;
 
@@ -127,20 +146,7 @@ final class AppRepository
             $this->pdo->exec('ALTER TABLE ' . $this->t('votes') . ' ADD KEY idx_vote_token (vote_token)');
         }
 
-        if (!$this->columnExists('orders', 'dish_size')) {
-            $this->pdo->exec('ALTER TABLE ' . $this->t('orders') . ' ADD COLUMN dish_size VARCHAR(40) NOT NULL DEFAULT "" AFTER dish_name');
-        }
-        if (!$this->columnExists('orders', 'created_by_token')) {
-            $this->pdo->exec('ALTER TABLE ' . $this->t('orders') . ' ADD COLUMN created_by_token VARCHAR(64) NOT NULL DEFAULT "" AFTER id');
-            $this->pdo->exec('ALTER TABLE ' . $this->t('orders') . ' ADD KEY idx_created_by_token (created_by_token)');
-        }
-        if (!$this->columnExists('orders', 'is_paid')) {
-            $this->pdo->exec('ALTER TABLE ' . $this->t('orders') . ' ADD COLUMN is_paid TINYINT(1) NOT NULL DEFAULT 0 AFTER payment_method');
-        }
-
-        if ($this->columnDataType('orders', 'dish_size') === 'enum') {
-            $this->pdo->exec('ALTER TABLE ' . $this->t('orders') . ' MODIFY COLUMN dish_size VARCHAR(40) NOT NULL DEFAULT ""');
-        }
+        $this->migrateOrderColumns();
 
         if (!$this->columnExists('admin_users', 'role')) {
             $this->pdo->exec('ALTER TABLE ' . $this->t('admin_users') . ' ADD COLUMN role ENUM("admin", "orga") NOT NULL DEFAULT "admin" AFTER password_hash');
@@ -396,42 +402,111 @@ final class AppRepository
         }
     }
 
+    /** @return array<int,int> Kategorie-ID => zuerst gewähltes Restaurant */
+    public function votesByCategory(string $token): array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT s.category_id, v.supplier_id
+             FROM ' . $this->t('votes') . ' v
+             JOIN ' . $this->t('suppliers') . ' s ON s.id = v.supplier_id
+             WHERE v.vote_token = :token ORDER BY v.id'
+        );
+        $stmt->execute([':token' => $token]);
+        $choices = [];
+        foreach ($stmt as $row) {
+            $choices[(int) $row['category_id']] ??= (int) $row['supplier_id'];
+        }
+        return $choices;
+    }
+
     public function voteCountForToken(string $token): int
     {
-        $stmt = $this->pdo->prepare('SELECT COUNT(*) FROM ' . $this->t('votes') . ' WHERE vote_token=:t');
-        $stmt->execute([':t' => $token]);
-        return (int) $stmt->fetchColumn();
+        return count($this->votesByCategory($token));
     }
 
-    public function hasVoteForTokenAndSupplier(string $token, int $supplierId): bool
+    /** Gibt die neue Stimmenzahl zurück. Auch parallele Anfragen müssen die Limits einhalten. */
+    public function recordVote(string $token, int $supplierId): int
     {
-        $stmt = $this->pdo->prepare('SELECT 1 FROM ' . $this->t('votes') . ' WHERE vote_token=:t AND supplier_id=:s LIMIT 1');
-        $stmt->execute([':t' => $token, ':s' => $supplierId]);
-        return (bool) $stmt->fetchColumn();
+        $ownTransaction = !$this->pdo->inTransaction();
+        if ($ownTransaction) {
+            $this->pdo->beginTransaction();
+        }
+        try {
+            // Der gemeinsame Tagesstatus serialisiert die kurze Prüfung und das Einfügen.
+            $this->pdo->query("SELECT setting_value FROM " . $this->t('settings') .
+                " WHERE setting_key = 'last_reset_at' FOR UPDATE")->fetchColumn();
+            $stmt = $this->pdo->prepare('SELECT category_id FROM ' . $this->t('suppliers') . ' WHERE id = ? AND is_active = 1 FOR UPDATE');
+            $stmt->execute([$supplierId]);
+            $categoryId = (int) $stmt->fetchColumn();
+            if (!$categoryId) {
+                throw new DomainException('Dieses Restaurant steht nicht zur Wahl.');
+            }
+
+            $choices = $this->votesByCategory($token);
+            if (count($choices) >= 2) {
+                throw new DomainException('Du hast heute bereits beide Stimmen abgegeben.');
+            }
+            if (isset($choices[$categoryId])) {
+                throw new DomainException('Du hast in dieser Kategorie schon abgestimmt. Wähle eine andere Kategorie.');
+            }
+
+            $sql = 'INSERT INTO ' . $this->t('votes') . ' (vote_token, supplier_id, created_at, updated_at)
+                    VALUES (:t,:s,NOW(),NOW())';
+            $this->pdo->prepare($sql)->execute([':t' => $token, ':s' => $supplierId]);
+            if ($ownTransaction) {
+                $this->pdo->commit();
+            }
+            return count($choices) + 1;
+        } catch (Throwable $e) {
+            if ($ownTransaction && $this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $e;
+        }
     }
 
-    public function recordVote(string $token, int $supplierId): void
+    public function voteResults(int $excludedSupplierId = 0, ?string $weekday = null): array
     {
-        $sql = 'INSERT INTO ' . $this->t('votes') . ' (vote_token, supplier_id, created_at, updated_at)
-                VALUES (:t,:s,NOW(),NOW())';
-        $this->pdo->prepare($sql)->execute([':t' => $token, ':s' => $supplierId]);
-    }
-
-    public function voteResults(): array
-    {
-        $sql = 'SELECT s.id, s.name, c.name AS category_name, s.menu_url, s.order_method,
+        // Auch bei Altstimmen oder einer geänderten Zuordnung zählt je Kategorie nur die erste Wahl.
+        $sql = 'SELECT s.id, s.category_id, s.name, c.name AS category_name, s.menu_url, s.order_method,
                        COALESCE(GROUP_CONCAT(DISTINCT sw.weekday_key ORDER BY sw.weekday_key SEPARATOR ","), "") AS available_weekdays,
-                       COUNT(DISTINCT v.id) AS votes
+                       COUNT(DISTINCT first_vote.id) AS votes
                 FROM ' . $this->t('suppliers') . ' s
-                LEFT JOIN ' . $this->t('categories') . ' c ON c.id=s.category_id
+                JOIN ' . $this->t('categories') . ' c ON c.id=s.category_id
                 LEFT JOIN ' . $this->t('votes') . ' v ON v.supplier_id=s.id
+                LEFT JOIN (
+                    SELECT MIN(ballot.id) AS id
+                    FROM ' . $this->t('votes') . ' ballot
+                    JOIN ' . $this->t('suppliers') . ' restaurant ON restaurant.id=ballot.supplier_id
+                    GROUP BY ballot.vote_token, restaurant.category_id
+                ) first_vote ON first_vote.id=v.id
                 LEFT JOIN ' . $this->t('supplier_weekdays') . ' sw ON sw.supplier_id=s.id
                 WHERE s.is_active=1
-                GROUP BY s.id,s.name,c.name,s.menu_url,s.order_method
-                ORDER BY votes DESC, s.id ASC';
-        $rows = $this->pdo->query($sql)->fetchAll();
-        $weekdayKey = current_weekday_key();
-        return array_values(array_filter($rows, static fn(array $supplier): bool => supplier_available_on_weekday($supplier, $weekdayKey)));
+                GROUP BY s.id,s.category_id,s.name,c.name,s.menu_url,s.order_method';
+
+        $weekday ??= current_weekday_key();
+        $rows = [];
+        $totals = [];
+        foreach ($this->pdo->query($sql) as $row) {
+            if ((int) $row['id'] === $excludedSupplierId || !supplier_available_on_weekday($row, $weekday)) {
+                continue;
+            }
+            $categoryId = (int) $row['category_id'];
+            $totals[$categoryId] = ($totals[$categoryId] ?? 0) + (int) $row['votes'];
+            $rows[] = $row;
+        }
+
+        // Kategorie vor Restaurant. Bei Gleichstand entscheidet jeweils die kleinere ID.
+        usort($rows, static fn(array $a, array $b): int =>
+            ($totals[$b['category_id']] <=> $totals[$a['category_id']])
+            ?: ($a['category_id'] <=> $b['category_id'])
+            ?: ($b['votes'] <=> $a['votes'])
+            ?: ($a['id'] <=> $b['id'])
+        );
+        foreach ($rows as $index => $row) {
+            $rows[$index]['category_votes'] = $totals[$row['category_id']];
+        }
+        return $rows;
     }
 
     public function hasRatingForTokenAndSupplier(string $token, int $supplierId): bool
@@ -473,9 +548,9 @@ final class AppRepository
         return $stats;
     }
 
-    public function winner(): ?array
+    public function winner(?array $rows = null): ?array
     {
-        $rows = $this->voteResults();
+        $rows ??= $this->voteResults();
         if (!$rows) {
             return null;
         }

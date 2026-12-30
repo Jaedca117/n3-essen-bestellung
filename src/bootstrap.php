@@ -2,10 +2,16 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/helpers.php';
+require_once __DIR__ . '/ui.php';
+
 $configPath = dirname(__DIR__) . '/config.php';
 if (!is_file($configPath)) {
     http_response_code(500);
-    echo 'Konfiguration fehlt. Bitte config.sample.php nach config.php kopieren und anpassen.';
+    page_start([], 'Konfiguration fehlt', 'home');
+    echo '<h1 class="n3-title">Konfiguration fehlt</h1>';
+    feedback('Kopiere config.sample.php nach config.php und trage die Datenbankverbindung ein.', null);
+    page_end();
     exit;
 }
 
@@ -26,4 +32,3 @@ if (session_status() !== PHP_SESSION_ACTIVE) {
 require_once __DIR__ . '/Database.php';
 require_once __DIR__ . '/AppRepository.php';
 require_once __DIR__ . '/AppService.php';
-require_once __DIR__ . '/helpers.php';

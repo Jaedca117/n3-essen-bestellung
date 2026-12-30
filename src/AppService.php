@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 final class AppService
 {
+    public const DEFAULT_RESET_TIME = '23:00';
+
     public function __construct(private readonly AppRepository $repo)
     {
     }
@@ -45,16 +47,16 @@ final class AppService
 
     public function runResetIfDue(array $settings): void
     {
-        $resetTime = (string) ($settings['daily_reset_time'] ?? '10:30:00');
+        $resetTime = trim((string) ($settings['daily_reset_time'] ?? '')) ?: self::DEFAULT_RESET_TIME;
         $lastResetAt = trim((string) ($settings['last_reset_at'] ?? ''));
 
         $now = new DateTimeImmutable('now');
         $today = $now->format('Y-m-d');
         $todayStart = $today . ' 00:00:00';
         if ($this->repo->hasStaleDailyDataBefore($todayStart)) {
-            $winner = $this->winner($settings);
-            $lastSupplierId = $winner ? (string) ((int) ($winner['id'] ?? 0)) : '';
             $sourceWeekday = $this->sourceWeekdayForReset($lastResetAt, $now);
+            $winner = $this->winner($settings, weekday: $sourceWeekday);
+            $lastSupplierId = $winner ? (string) ((int) ($winner['id'] ?? 0)) : '';
             $this->repo->saveSetting('last_supplier_id_' . $sourceWeekday, $lastSupplierId);
             $this->repo->resetDaily((($settings['reset_daily_note'] ?? '1') === '1'));
             return;
@@ -62,13 +64,14 @@ final class AppService
 
         $todayResetMoment = new DateTimeImmutable($now->format('Y-m-d') . ' ' . $resetTime);
 
-        $lastResetDay = $lastResetAt !== '' ? (new DateTimeImmutable($lastResetAt))->format('Y-m-d') : '1970-01-01';
-        $needsReset = $now >= $todayResetMoment && $lastResetDay !== $today;
+        // Ein nachgeholter Reset vom Vortag zählt nicht für den heutigen Abend.
+        $needsReset = $now >= $todayResetMoment
+            && ($lastResetAt === '' || new DateTimeImmutable($lastResetAt) < $todayResetMoment);
 
         if ($needsReset) {
             $winner = $this->winner($settings);
             $lastSupplierId = $winner ? (string) ((int) ($winner['id'] ?? 0)) : '';
-            $sourceWeekday = $this->sourceWeekdayForReset($lastResetAt, $now);
+            $sourceWeekday = strtolower($now->format('l'));
             $this->repo->saveSetting('last_supplier_id_' . $sourceWeekday, $lastSupplierId);
             $this->repo->resetDaily((($settings['reset_daily_note'] ?? '1') === '1'));
         }
@@ -88,18 +91,28 @@ final class AppService
         return (int) $result['request_count'] <= $max;
     }
 
-    public function winner(array $settings): ?array
+    public function voteResults(array $settings, ?string $weekday = null): array
+    {
+        $weekday ??= current_weekday_key();
+        $excluded = ($settings['exclude_last_week_supplier_' . $weekday] ?? '0') === '1'
+            ? (int) ($settings['last_supplier_id_' . $weekday] ?? 0) : 0;
+        return $this->repo->voteResults($excluded, $weekday);
+    }
+
+    public function winner(array $settings, ?array $results = null, ?string $weekday = null): ?array
     {
         $manualId = (int) ($settings['manual_winner_supplier_id'] ?? 0);
-        $results = $this->repo->voteResults();
+        $results ??= $this->voteResults($settings, $weekday);
         if ($manualId > 0) {
-            foreach ($results as $r) {
-                if ((int) $r['id'] === $manualId) {
-                    return $r;
-                }
+            // Die Orga kann den Vorwochensieger trotz der automatischen Rotation festlegen.
+            $manual = array_column($results, null, 'id')[$manualId]
+                ?? array_column($this->repo->voteResults(0, $weekday), null, 'id')[$manualId]
+                ?? null;
+            if ($manual !== null) {
+                return $manual;
             }
         }
-        return $this->repo->winner();
+        return $this->repo->winner($results);
     }
 
     private function timeSettingForDay(array $settings, string $dayKey, string $fallback): string

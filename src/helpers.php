@@ -161,34 +161,34 @@ function supplier_available_on_weekday(array $supplier, string $weekdayKey): boo
  *   payment_method:string,
  *   note:string
  * } $payload
- * @return list<string>
+ * @return array<string,string>
  */
 function validate_order_payload(array $payload, bool $paypalEnabled): array
 {
     $errors = [];
     if (mb_strlen($payload['nickname']) < 2 || mb_strlen($payload['nickname']) > 40) {
-        $errors[] = 'Name muss 2-40 Zeichen haben.';
+        $errors['nickname'] = 'Gib 2 bis 40 Zeichen ein.';
     }
     if (mb_strlen($payload['dish_no']) > 20) {
-        $errors[] = 'Essensnummer ist zu lang.';
+        $errors['dish_no'] = 'Gib höchstens 20 Zeichen ein.';
     }
     if (mb_strlen($payload['dish_name']) < 2 || mb_strlen($payload['dish_name']) > 120) {
-        $errors[] = 'Gericht muss 2-120 Zeichen haben.';
+        $errors['dish_name'] = 'Gib 2 bis 120 Zeichen ein.';
     }
     if (mb_strlen($payload['dish_size']) > 40) {
-        $errors[] = 'Größe darf höchstens 40 Zeichen haben.';
+        $errors['dish_size'] = 'Größe darf höchstens 40 Zeichen haben.';
     }
     if ($payload['price'] <= 0 || $payload['price'] > 999) {
-        $errors[] = 'Preis muss zwischen 0,01 und 999 liegen.';
+        $errors['price'] = 'Gib einen Preis von 0,01 bis 999 € ein.';
     }
     if (!in_array($payload['payment_method'], ['bar', 'paypal'], true)) {
-        $errors[] = 'Ungültige Zahlungsart.';
+        $errors['payment_method'] = 'Ungültige Zahlungsart.';
     }
     if (!$paypalEnabled && $payload['payment_method'] === 'paypal') {
-        $errors[] = 'PayPal ist heute nicht verfügbar.';
+        $errors['payment_method'] = 'PayPal ist heute nicht verfügbar.';
     }
     if (mb_strlen($payload['note']) > 200) {
-        $errors[] = 'Bemerkung darf höchstens 200 Zeichen haben.';
+        $errors['note'] = 'Bemerkung darf höchstens 200 Zeichen haben.';
     }
     return $errors;
 }

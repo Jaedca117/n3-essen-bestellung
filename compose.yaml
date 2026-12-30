@@ -1,0 +1,46 @@
+name: n3-essensbestellung
+
+services:
+  web:
+    build: ./docker
+    ports:
+      - "127.0.0.1:${N3_PORT:-8088}:80"
+    environment:
+      TZ: Europe/Berlin
+      N3_DB_PASSWORD: ${N3_DB_PASSWORD:-local-test-only}
+    volumes:
+      - ./public:/var/www/html/public:ro
+      - ./src:/var/www/html/src:ro
+      - ./sql:/var/www/html/sql:ro
+      - ./docker/config.php:/var/www/html/config.php:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "php", "/opt/check.php"]
+      interval: 30s
+      start_period: 15s
+      start_interval: 2s
+      timeout: 5s
+      retries: 3
+
+  db:
+    image: mariadb:11.4.14
+    environment:
+      TZ: Europe/Berlin
+      MARIADB_DATABASE: n3_test
+      MARIADB_USER: n3
+      MARIADB_PASSWORD: ${N3_DB_PASSWORD:-local-test-only}
+      MARIADB_RANDOM_ROOT_PASSWORD: "1"
+    volumes:
+      - database:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      start_period: 30s
+      start_interval: 2s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  database:

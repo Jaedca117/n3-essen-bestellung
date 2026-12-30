@@ -34,6 +34,45 @@ Warum passend:
 - Für Enduser: `docs/anleitung-enduser.md`
 - Für Orgamitglieder: `docs/anleitung-orgamitglieder.md`
 
+## Lokale Testumgebung mit Docker
+
+Starte die Testumgebung im Projektordner. Getestet mit Docker 29.1.3 und Docker Compose 2.40.3.
+
+```bash
+docker compose up -d --build --wait
+```
+
+1. Öffne die [Verwaltung](http://127.0.0.1:8088/admin) und lege beim ersten Aufruf dein lokales Admin-Konto an.
+2. Lege unter **Lieferanten** mindestens zwei aktive Testlieferanten an oder importiere die unten beschriebenen Beispieldaten.
+3. Passe bei Bedarf den heutigen Tag im **Wochenplan** an. Vor dem Abstimmungsende kannst du [abstimmen](http://127.0.0.1:8088/), danach bis zum Bestellende bestellen. Nach Bestellende können Personen mit Bestellung den Lieferanten bewerten.
+4. Prüfe Bestellungen und Zahlungen in der [Druckansicht](http://127.0.0.1:8088/print). Zum Testen mit mehreren Mitgliedern eignen sich getrennte Browserprofile.
+
+| Aufgabe | Befehl |
+| --- | --- |
+| Status prüfen | `docker compose ps` |
+| Webserver-Protokoll ansehen | `docker compose logs -f web` |
+| Anhalten | `docker compose stop` |
+| Wieder starten | `docker compose up -d --wait` |
+| Container entfernen und Daten behalten | `docker compose down` |
+
+Apache mit PHP 8.3 liest `public/`, `src/`, `sql/` und `docker/config.php` schreibgeschützt aus dem Projekt. Änderungen daran sind beim nächsten Aufruf wirksam. Nach Änderungen am Dockerfile oder der Apache-Konfiguration führe den ersten Startbefehl erneut aus.
+
+Die Testumgebung verwendet eine eigene MariaDB 11.4 im Docker-Netz und das Volume `n3-essensbestellung_database`. Die Anwendung führt auch hier den regulären Tagesreset durch. **`docker compose down -v` löscht zusätzlich die gesamte lokale Testdatenbank einschließlich der Konten.**
+
+Nur der Webserver ist über die lokale Adresse erreichbar. Für einen anderen Port kannst du in einer lokalen `.env` beispielsweise `N3_PORT=8090` setzen. Das voreingestellte Datenbankpasswort ist ausschließlich für lokale Tests gedacht. Ein eigenes `N3_DB_PASSWORD` kannst du vor der ersten Initialisierung in `.env` festlegen. Bei einem vorhandenen Volume ändert diese Einstellung das Passwort des Datenbankbenutzers nicht. Die `config.php` einer Webspace-Installation bleibt separat.
+
+### Beispieldaten für Docker
+
+Öffne zuerst die [Startseite](http://127.0.0.1:8088/), damit die Anwendung einen fälligen Tagesreset abschließt. Führe dann im Projektordner diesen Befehl aus.
+
+```bash
+docker compose exec -T web php < docker/seed.php
+```
+
+Der Import ergänzt fiktive Lieferanten mit unterschiedlichen Öffnungstagen und Bewertungen. Er lässt vorhandene Konten, Einstellungen und gleichnamige Lieferanten unverändert. An aktiven Tagen kommen Stimmen für verfügbare Anbieter hinzu. Wenn die Pizzeria Forno Rosso führt und noch keine Bestellungen vorliegen, legt er 14 Bestellungen an. PayPal wird nur bei aktiviertem Tageskonto als Zahlungsart eingetragen. Der Import löst keine Zahlung aus.
+
+Die Beispielbestellungen gehören zu fiktiven Browserprofilen. Du siehst sie in der Verwaltung und der Druckansicht, auch während der Abstimmung. Nach dem automatischen Tagesreset kannst du den Befehl erneut ausführen.
+
 ## Installation (Webspace)
 
 1. Dateien hochladen.
@@ -190,10 +229,17 @@ Die Anwendung bestimmt den Status aus aktueller Uhrzeit + Einstellungen:
 - `voting_end_time` → Ende Abstimmung
 - `order_end_time` → Ende Bestellphase
 
+### Abstimmung und Gewinner
+
+Pro Browser und Tag sind zwei Stimmen für Restaurants aus unterschiedlichen Kategorien möglich. Jede Stimme zählt für das gewählte Restaurant und für dessen Kategorie. Zuerst entscheidet die Summe der Stimmen je Kategorie, dann die Stimmenzahl der Restaurants in der führenden Kategorie. Bei Gleichstand hat auf jeder Stufe die kleinere ID Vorrang. Ohne Stimmen gibt es keinen automatischen Gewinner. Die manuelle Auswahl der Orga hat weiterhin Vorrang.
+
+Bei mehreren früheren Stimmen desselben Browsers in einer Kategorie zählt nur die erste. Die gespeicherten Stimmen bleiben bis zum regulären Reset erhalten.
+
 ### Reset ohne Cron
 
-Bei jedem Seitenaufruf wird geprüft, ob `daily_reset_time` erreicht ist und ob heute schon zurückgesetzt wurde.
-Wenn nicht, werden Stimmen + Bestellungen + Tagesstatus zurückgesetzt.
+Der automatische Tagesreset erfolgt beim ersten Seitenaufruf ab 23:00 Uhr (Standard bei Neuinstallationen). Unter **Einstellungen** kannst du die Uhrzeit ändern. Bei bestehenden Installationen gilt der gespeicherte Wert von `daily_reset_time`.
+
+Sind beim ersten Aufruf am Folgetag noch Stimmen oder Bestellungen vom Vortag vorhanden, werden sie direkt gelöscht. Der nächste Abendtermin bleibt bestehen. Bewertungen bleiben erhalten.
 
 ## Sicherheit / Missbrauchsschutz
 
@@ -205,8 +251,16 @@ Wenn nicht, werden Stimmen + Bestellungen + Tagesstatus zurückgesetzt.
 - Einfaches Rate-Limiting (Votes/Bestellungen/Login)
 - Bearbeitung/Löschung von Bestellungen nur via Bearbeitungstoken
 
-## Hinweise für Updates
+## Bestehende Installation aktualisieren
 
-- Vor Update DB-Backup machen.
-- Bei Schema-Änderungen SQL gezielt migrieren.
-- `config.php` unverändert lassen, nur neue Keys ergänzen.
+1. Warte das Ende der Bestellrunde ab. Unterbrich während des Updates die Zugriffe und sichere Dateien und Datenbank zusammen. Der erste Seitenaufruf kann einen fälligen Tagesreset auslösen.
+2. Kopiere `public/` einschließlich `.htaccess`, `src/` und `sql/` vollständig über die vorhandenen Ordner. Behalte `config.php`, den Tabellenpräfix und eigene Dateien wie das Vereinslogo bei.
+3. Leere bei aktivem PHP-OPcache den Cache der Anwendung oder starte den zugehörigen PHP-Dienst neu, damit alle Dateien vom gleichen Stand geladen werden.
+4. Öffne die Startseite einmal. Die Anwendung ergänzt das Schema automatisch. Der Datenbankbenutzer benötigt dafür auch die Rechte zum Anlegen und Ändern der Tabellen und Indizes. Ein manueller SQL-Import ist für die getesteten Versionen nicht erforderlich.
+5. Prüfe Anmeldung, Restaurants, Bestellzeiten und PayPal-Zuordnung je Wochentag. Die gespeicherte Resetzeit bleibt erhalten. Für einen Reset um 23 Uhr stelle unter **Einstellungen → Täglicher Reset** den Wert **23:00** ein. Gib die Anwendung danach wieder frei.
+
+Alte Bestellkennungen (`public_id`, `edit_token`) bleiben erhalten. Neue Bestellungen dürfen diese Felder leer lassen. Die Bearbeitung im ursprünglichen Browser setzt eine gespeicherte Browserzuordnung (`created_by_token`) voraus. Bei einem Rollback stelle Datenbank und Dateien gemeinsam aus der Sicherung wieder her.
+
+### Update lokal testen
+
+Mit Docker Compose und der Git-Historie prüft `bash tests/upgrade.sh` das Update von `a13d2e6` und `4dfe387`. Der Test legt mit dem jeweiligen alten PHP-Code Beispieldaten in einer separaten, flüchtigen MariaDB an und prüft sie nach dem Update. Die laufende Testdatenbank bleibt unverändert.

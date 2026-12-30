@@ -12,13 +12,12 @@ Diese Anleitung richtet sich an Mitglieder, die **abstimmen** und anschließend 
 
 ## 2) In der Abstimmungsphase abstimmen
 
-1. Wähle den Lieferanten aus (z. B. Lieferant A/B/C).
-2. Trage deinen Namen ein.
-3. Sende die Stimme ab.
+1. Wähle ein Restaurant und drücke **Abstimmen**.
+2. Deine zweite Stimme kannst du einem Restaurant **in einer anderen Kategorie** geben.
 
-Hinweise:
-- Jede Stimme zählt für den aktuellen Tag.
-- Nach Ende der Abstimmung wechselt das Tool automatisch in den Bestellmodus.
+Im Zwischenstand siehst du die Stimmen je Kategorie und darunter die Stimmen für jedes Restaurant. Zuerst gewinnt die Kategorie mit den meisten Stimmen. Innerhalb dieser Kategorie gewinnt das Restaurant mit den meisten Stimmen.
+
+Zwei italienische Restaurants erhalten vier und drei Stimmen. Ein Burgerrestaurant erhält sechs Stimmen. Italienisch gewinnt mit sieben Stimmen. Bestellt wird beim italienischen Restaurant mit vier Stimmen.
 
 ## 3) In der Bestellphase bestellen
 

@@ -20,6 +20,9 @@ $state = $service->runtimeState();
 $message = isset($_SESSION['flash_message']) ? (string) $_SESSION['flash_message'] : null;
 $error = isset($_SESSION['flash_error']) ? (string) $_SESSION['flash_error'] : null;
 $editOrder = null;
+$draft = $_SESSION['order_draft'] ?? [];
+$fieldErrors = $_SESSION['order_errors'] ?? [];
+unset($_SESSION['order_draft'], $_SESSION['order_errors']);
 unset($_SESSION['flash_message'], $_SESSION['flash_error']);
 
 if (empty($_COOKIE['vote_token'])) {
@@ -40,13 +43,9 @@ if (isset($_GET['edit_id'])) {
     }
 }
 
-$voteCount = $repo->voteCountForToken((string) $_COOKIE['vote_token']);
-$hasVoted = $voteCount >= 2;
 $settings = $state['settings'];
-$weekdayKey = current_weekday_key();
-$excludeLastWeekSupplier = (($settings['exclude_last_week_supplier_' . $weekdayKey] ?? '0') === '1');
-$excludedSupplierId = $excludeLastWeekSupplier ? (int) ($settings['last_supplier_id_' . $weekdayKey] ?? 0) : 0;
-$winner = $service->winner($settings);
+$voteResults = $service->voteResults($settings);
+$winner = $service->winner($settings, $voteResults);
 $hasPlacedOrder = $repo->hasOrdersByOwnerToken((string) $_COOKIE['vote_token']);
 $hasRatedWinner = $winner ? $repo->hasRatingForTokenAndSupplier((string) $_COOKIE['vote_token'], (int) $winner['id']) : false;
 
@@ -55,32 +54,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $orderId = 0;
 
     if (!verify_csrf_token($_POST['csrf'] ?? null)) {
-        $error = 'Ungültiges Formular-Token. Bitte Seite neu laden.';
+        $error = 'Das Formular ist abgelaufen. Lade die Seite neu.';
     } elseif ($action === 'vote') {
-        if ($state['phase'] !== 'voting') {
-            $error = 'Die Abstimmungsphase ist beendet.';
+        $supplierId = (int) ($_POST['supplier_id'] ?? 0);
+        if ($state['day_disabled'] || $state['phase'] !== 'voting') {
+            $error = 'Die Abstimmung ist geschlossen.';
         } elseif (!$service->canProceed('vote', client_ip())) {
-            $error = 'Zu viele Abstimmungen in kurzer Zeit. Bitte kurz warten.';
+            $error = 'Zu viele Abstimmungen in kurzer Zeit. Warte kurz und versuche es erneut.';
+        } elseif (!isset(array_column($voteResults, null, 'id')[$supplierId])) {
+            $error = 'Dieses Restaurant steht nicht zur Wahl.';
         } else {
-            $supplierId = (int) ($_POST['supplier_id'] ?? 0);
-            $availableSuppliers = array_values(array_filter(
-                $repo->suppliers(),
-                static fn(array $supplier): bool => (int) ($supplier['id'] ?? 0) !== $excludedSupplierId
-            ));
-            $ids = array_map(static fn($r) => (int) $r['id'], $availableSuppliers);
-            if (!in_array($supplierId, $ids, true)) {
-                $error = 'Ungültiger Lieferant.';
-            } elseif ($repo->hasVoteForTokenAndSupplier((string) $_COOKIE['vote_token'], $supplierId)) {
-                $error = 'Du hast für diesen Lieferanten bereits abgestimmt.';
-            } elseif ($hasVoted) {
-                $error = 'Du hast heute bereits 2 Stimmen abgegeben.';
-            } else {
-                $repo->recordVote((string) $_COOKIE['vote_token'], $supplierId);
-                $voteCount++;
-                $hasVoted = $voteCount >= 2;
-                $message = $hasVoted
-                    ? 'Danke! Deine zweite Stimme wurde gespeichert.'
-                    : 'Danke! Deine Stimme wurde gespeichert. Du kannst noch eine zweite Stimme abgeben.';
+            try {
+                $count = $repo->recordVote((string) $_COOKIE['vote_token'], $supplierId);
+                $message = $count === 2 ? 'Zweite Stimme gespeichert.' : 'Erste Stimme gespeichert.';
+            } catch (DomainException $e) {
+                $error = $e->getMessage();
             }
         }
     }
@@ -89,7 +77,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($state['phase'] !== 'ordering') {
             $error = 'Bestellungen sind aktuell nicht möglich.';
         } elseif (!$service->canProceed($action === 'order_create' ? 'order_create' : 'order_update', client_ip())) {
-            $error = 'Zu viele Aktionen in kurzer Zeit. Bitte kurz warten.';
+            $error = 'Warte kurz und versuche es erneut.';
         } else {
             $orderId = (int) ($_POST['order_id'] ?? 0);
             $errors = [];
@@ -106,12 +94,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ];
                 $errors = validate_order_payload($payload, $state['paypal_enabled']);
                 if (empty($_POST['confirmed'])) {
-                    $errors[] = 'Bitte verbindliche Bestellung bestätigen.';
+                    $errors['confirmed'] = 'Bestätige die verbindliche Bestellung.';
                 }
             }
 
             if ($errors) {
-                $error = implode(' ', $errors);
+                $_SESSION['order_draft'] = $payload + ['confirmed' => !empty($_POST['confirmed'])];
+                $_SESSION['order_errors'] = $errors;
             } elseif ($action === 'order_create') {
                 $payload['created_by_token'] = (string) $_COOKIE['vote_token'];
                 $repo->createOrder($payload);
@@ -146,7 +135,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } elseif ($hasRatedWinner) {
             $error = 'Du hast diesen Lieferanten bereits bewertet.';
         } elseif (!$service->canProceed('supplier_rating', client_ip())) {
-            $error = 'Zu viele Aktionen in kurzer Zeit. Bitte kurz warten.';
+            $error = 'Warte kurz und versuche es erneut.';
         } else {
             $supplierId = (int) ($_POST['supplier_id'] ?? 0);
             $rating = (int) ($_POST['rating'] ?? 0);
@@ -157,7 +146,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } else {
                 $repo->recordSupplierRating((string) $_COOKIE['vote_token'], $supplierId, $rating);
                 $hasRatedWinner = true;
-                $message = 'Danke! Deine Bewertung wurde gespeichert.';
+                $message = 'Bewertung gespeichert.';
             }
         }
     }
@@ -166,11 +155,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $_SESSION['flash_message'] = $message;
     }
     if ($error !== null) {
+        if (in_array($action, ['order_create', 'order_update'], true) && $state['phase'] === 'ordering') {
+            $_SESSION['order_draft'] = array_filter(array_intersect_key($_POST, array_flip([
+                'nickname', 'dish_no', 'dish_name', 'dish_size', 'price', 'payment_method', 'note', 'confirmed'
+            ])), 'is_string');
+            $orderId = (int) ($_POST['order_id'] ?? 0);
+        }
         $_SESSION['flash_error'] = $error;
     }
 
     $redirectParams = [];
-    if ($action === 'order_update' && $error !== null && $orderId > 0) {
+    if ($action === 'order_update' && ($error !== null || isset($_SESSION['order_errors'])) && $orderId > 0) {
         $redirectParams['edit_id'] = $orderId;
     }
 
@@ -186,22 +181,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     exit;
 }
 
-$dailyResetTime = trim((string) ($settings['daily_reset_time'] ?? '10:30:00'));
+$dailyResetTime = trim((string) ($settings['daily_reset_time'] ?? ''));
 if (preg_match('/^\d{2}:\d{2}/', $dailyResetTime) === 1) {
     $dailyResetTime = substr($dailyResetTime, 0, 5);
 } else {
-    $dailyResetTime = '10:30';
+    $dailyResetTime = AppService::DEFAULT_RESET_TIME;
 }
-$suppliers = $repo->suppliers();
-$suppliers = array_values(array_filter(
-    $suppliers,
-    static fn(array $supplier): bool => (int) ($supplier['id'] ?? 0) !== $excludedSupplierId
-));
-$voteResults = $repo->voteResults();
-$voteResults = array_values(array_filter(
-    $voteResults,
-    static fn(array $supplier): bool => (int) ($supplier['id'] ?? 0) !== $excludedSupplierId
-));
 $supplierRatingStats = $repo->supplierRatingStatsBySupplierId();
 $orders = $repo->ordersByOwnerToken((string) $_COOKIE['vote_token']);
 $totals = $repo->orderTotalsByOwnerToken((string) $_COOKIE['vote_token']);
@@ -212,210 +197,195 @@ if (!$state['paypal_enabled']) {
     $displayTotals['all'] = (float) $displayTotals['bar'];
 }
 
-$groupedSuppliers = [];
-foreach ($suppliers as $supplier) {
-    $groupedSuppliers[$supplier['category_name'] ?? 'Sonstiges'][] = $supplier;
+$disabled = $state['day_disabled'];
+$voting = !$disabled && $state['phase'] === 'voting';
+$ordering = !$disabled && $state['phase'] === 'ordering';
+$choices = $voting ? $repo->votesByCategory((string) $_COOKIE['vote_token']) : [];
+$standings = [];
+foreach ($voteResults as $row) {
+    $standings[(int) $row['category_id']][] = $row;
+}
+$remaining = min(2 - count($choices), count(array_diff_key($standings, $choices)));
+$hasVoted = $remaining <= 0;
+
+// Die Auswahlliste bleibt alphabetisch, auch wenn sich der Zwischenstand ändert.
+$groupedSuppliers = $standings;
+uasort($groupedSuppliers, static fn(array $a, array $b): int => strnatcasecmp($a[0]['category_name'], $b[0]['category_name']));
+foreach ($groupedSuppliers as $categoryId => $items) {
+    usort($groupedSuppliers[$categoryId], static fn(array $a, array $b): int => strnatcasecmp($a['name'], $b['name']));
 }
 
-$formatSupplierAverageRating = static function (int $supplierId) use ($supplierRatingStats): string {
-    $avg = (float) ($supplierRatingStats[$supplierId]['avg'] ?? 0.0);
-    if ($avg <= 0) {
-        return '-';
-    }
-    return number_format($avg, 1, ',', '.');
+$title = match (true) {
+    $disabled => 'Bestellungen',
+    $voting => $standings && $hasVoted ? 'Zwischenstand' : 'Abstimmen',
+    $ordering => $editOrder ? 'Bestellung bearbeiten' : 'Bestellen',
+    default => 'Bestellphase beendet',
 };
-$dayDisabledNotice = trim((string) ($settings['day_disabled_notice'] ?? ''));
-if ($dayDisabledNotice === '') {
-    $dayDisabledNotice = 'Bestellungen sind heute deaktiviert.';
-}
+$rating = static function (int $id) use ($supplierRatingStats): string {
+    $avg = $supplierRatingStats[$id]['avg'] ?? null;
+    return $avg ? 'Ø ' . number_format($avg, 1, ',', '.') . ' von 5' : 'Noch nicht bewertet';
+};
+page_start($config, $title, 'home');
 ?>
-<!doctype html>
-<html lang="de">
-<head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title><?= e((string) ($config['app_name'] ?? 'Vereins-Essen')) ?></title>
-    <link rel="stylesheet" href="style.css">
-</head>
-<body>
-<main class="container">
-    <header class="hero">
-        <div class="hero-head">
-            <?php if (!empty($config['app_logo'])): ?>
-                <img class="hero-logo" src="<?= e((string) $config['app_logo']) ?>" alt="Vereinslogo">
-            <?php endif; ?>
-            <h1><?= e((string) ($config['app_name'] ?? 'Vereins-Essen')) ?></h1>
+<div class="n3-task">
+    <h1 class="n3-title"><?= e($title) ?></h1>
+    <?php if ($voting || $ordering): ?>
+        <div class="n3-row deadlines n3-number">
+            <span><?= icon('clock') ?><?= $voting ? 'Abstimmung' : 'Bestellung' ?> bis <?= $state[$voting ? 'voting_end' : 'order_end']->format('H:i') ?> Uhr</span>
+            <?php if ($voting): ?><span class="n3-meta">Bestellung bis <?= $state['order_end']->format('H:i') ?> Uhr</span><?php endif; ?>
         </div>
-        <?php if (!empty($settings['header_subtitle'])): ?><p><?= e((string) $settings['header_subtitle']) ?></p><?php endif; ?>
-        <?php if (!$state['day_disabled']): ?>
-            <p>Abstimmung bis <?= e($state['voting_end']->format('H:i')) ?> Uhr<br>Bestellung bis <?= e($state['order_end']->format('H:i')) ?> Uhr</p>
-        <?php endif; ?>
-        <?php if (!empty($settings['daily_note'])): ?><p class="notice info"><strong>Tageshinweis:</strong> <?= e((string) $settings['daily_note']) ?></p><?php endif; ?>
-        <?php if ($state['day_disabled']): ?><p class="notice error"><?= e($dayDisabledNotice) ?></p><?php endif; ?>
-    </header>
-
-    <?php if ($message): ?><p class="notice success"><?= e($message) ?></p><?php endif; ?>
-    <?php if ($error): ?><p class="notice error"><?= e($error) ?></p><?php endif; ?>
-
-    <?php if (!$state['day_disabled'] && $state['phase'] === 'voting' && !$hasVoted): ?>
-        <section class="card">
-            <h2>Abstimmen</h2>
-            <p class="muted">Du hast <?= (int) $voteCount ?> von 2 Stimmen abgegeben.</p>
-            <?php foreach ($groupedSuppliers as $category => $items): ?>
-                <details class="supplier-category" open>
-                    <summary>
-                        <span><?= e((string) $category) ?></span>
-                        <span class="supplier-category-count"><?= count($items) ?> Lieferant<?= count($items) === 1 ? '' : 'en' ?></span>
-                    </summary>
-                    <div class="supplier-grid">
-                        <?php foreach ($items as $supplier): ?>
-                            <form method="post" class="supplier-card">
-                                <input type="hidden" name="action" value="vote">
-                                <input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>">
-                                <input type="hidden" name="supplier_id" value="<?= (int) $supplier['id'] ?>">
-                                <strong><?= e((string) $supplier['name']) ?></strong>
-                                <a href="<?= e((string) $supplier['menu_url']) ?>" target="_blank" rel="noopener">Speisekarte</a>
-                                <span class="muted">Ø Bewertung: <?= e($formatSupplierAverageRating((int) $supplier['id'])) ?></span>
-                                <button type="submit">Dafür stimmen</button>
-                            </form>
-                        <?php endforeach; ?>
-                    </div>
-                </details>
-            <?php endforeach; ?>
-        </section>
     <?php endif; ?>
+</div>
+<?php if (!empty($settings['header_subtitle'])): ?><p class="n3-meta"><?= e($settings['header_subtitle']) ?></p><?php endif; ?>
+<?php if (!empty($settings['daily_note'])): ?><p class="n3-note"><?= icon('info') ?><?= e($settings['daily_note']) ?></p><?php endif; ?>
+<?php feedback($error, $message); ?>
 
-    <?php if (!$state['day_disabled'] && $state['phase'] === 'voting' && $hasVoted): ?>
-        <section class="card">
-            <h2>Abstimmen</h2>
-            <p class="notice success">Vielen Dank für deine Stimmen! Du hast heute bereits 2 Stimmen abgegeben – unten siehst du das aktuelle Zwischenergebnis.</p>
-        </section>
-    <?php endif; ?>
-
-    <?php if (!$state['day_disabled'] && $state['phase'] === 'voting'): ?>
-        <section class="card">
-            <h2>Zwischenstand</h2>
-            <table>
-                <thead><tr><th>Lieferant</th><th>Kategorie</th><th>Speisekarte</th><th>Ø Bewertung</th><th>Stimmen</th></tr></thead>
-                <tbody>
-                <?php foreach ($voteResults as $row): ?>
-                    <tr<?= ($winner && (int) $winner['id'] === (int) $row['id']) ? ' class="leading"' : '' ?>>
-                        <td><?= e((string) $row['name']) ?></td>
-                        <td><?= e((string) ($row['category_name'] ?? '-')) ?></td>
-                        <td><a href="<?= e((string) $row['menu_url']) ?>" target="_blank" rel="noopener">Link</a></td>
-                        <td><?= e($formatSupplierAverageRating((int) $row['id'])) ?></td>
-                        <td><?= (int) $row['votes'] ?></td>
-                    </tr>
-                <?php endforeach; ?>
-                </tbody>
-            </table>
-            <p class="muted">Bei Gleichstand gewinnt der Lieferant mit der kleineren ID (also der zuerst angelegte Lieferant).</p>
-        </section>
-    <?php endif; ?>
-
-    <?php if (!$state['day_disabled'] && $winner && $state['phase'] !== 'voting'): ?>
-        <section class="card">
-            <h2>Gewinner: <?= e((string) ($winner['category_name'] ?? '-')) ?></h2>
-            <p><?= e((string) $winner['name']) ?> - <a href="<?= e((string) $winner['menu_url']) ?>" target="_blank" rel="noopener">Speisekarte</a></p>
-        </section>
-    <?php endif; ?>
-
-    <?php if (!$state['day_disabled'] && $state['phase'] === 'ordering'): ?>
-        <section class="card">
-            <h2>Bestellen</h2>
-            <form method="post">
-                <input type="hidden" name="action" value="<?= $editOrder ? 'order_update' : 'order_create' ?>">
-                <input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>">
-                <label>Name/Kurzname<input type="text" name="nickname" maxlength="40" required value="<?= e((string) ($editOrder['nickname'] ?? '')) ?>"></label>
-                <label>Essensnummer<input type="text" name="dish_no" maxlength="20" value="<?= e((string) ($editOrder['dish_no'] ?? '')) ?>"></label>
-                <label>Gericht<input type="text" name="dish_name" maxlength="120" required value="<?= e((string) ($editOrder['dish_name'] ?? '')) ?>"></label>
-                <label>Größe (optional)<input type="text" name="dish_size" maxlength="40" placeholder="z. B. 30cm oder Familienpizza" value="<?= e((string) ($editOrder['dish_size'] ?? '')) ?>"></label>
-                <label>Preis in Euro<input type="number" step="0.01" min="0.01" max="999" name="price" required value="<?= e((string) ($editOrder['price'] ?? '')) ?>"></label>
-                <label>Zahlungsart
-                    <select name="payment_method">
-                        <option value="bar" <?= (($editOrder['payment_method'] ?? 'bar') === 'bar') ? 'selected' : '' ?>>Bar</option>
-                        <?php if ($state['paypal_enabled']): ?><option value="paypal" <?= (($editOrder['payment_method'] ?? '') === 'paypal') ? 'selected' : '' ?>>PayPal</option><?php endif; ?>
-                    </select>
-                </label>
-                <?php if (!$state['paypal_enabled']): ?><p class="muted">Heute ist nur BAR-Zahlung möglich.</p><?php endif; ?>
-                <label>Bemerkung<input type="text" name="note" maxlength="200" value="<?= e((string) ($editOrder['note'] ?? '')) ?>"></label>
-                <?php if ($editOrder): ?><input type="hidden" name="order_id" value="<?= (int) $editOrder['id'] ?>"><?php endif; ?>
-                <label class="check"><input type="checkbox" name="confirmed" value="1" required> Ich bestätige, dass ich verbindlich bestellen möchte.</label>
-                <button type="submit"><?= $editOrder ? 'Bestellung aktualisieren' : 'Bestellung speichern' ?></button>
-            </form>
-
-            <?php if ($editOrder): ?>
-                <form method="post"><input type="hidden" name="action" value="order_delete"><input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>"><input type="hidden" name="order_id" value="<?= (int) $editOrder['id'] ?>"><button type="submit" class="danger">Bestellung löschen</button></form>
-            <?php endif; ?>
-        </section>
-    <?php endif; ?>
-
-    <?php if (!$state['day_disabled'] && $state['phase'] !== 'voting'): ?>
-        <section class="card">
-            <h2>Meine Bestellungen</h2>
-            <?php if ($orders): ?>
-                <div class="my-orders-list">
-                    <?php foreach ($orders as $order): ?>
-                        <details class="my-order-item">
-                            <summary>
-                                <span class="my-order-title"><?= e((string) $order['dish_name']) ?></span>
-                                <span class="my-order-price"><?= number_format((float) $order['price'], 2, ',', '.') ?> €</span>
-                            </summary>
-                            <div class="my-order-content">
-                                <dl>
-                                    <div><dt>Name</dt><dd><?= e((string) $order['nickname']) ?></dd></div>
-                                    <div><dt>Essensnummer</dt><dd><?= e((string) ($order['dish_no'] !== '' ? $order['dish_no'] : '-')) ?></dd></div>
-                                    <div><dt>Größe</dt><dd><?php if (!empty($order['dish_size'])): ?><span class="dish-size"><?= e((string) $order['dish_size']) ?></span><?php else: ?>-<?php endif; ?></dd></div>
-                                    <div><dt>Zahlung</dt><dd><?= e(strtoupper((string) $order['payment_method'])) ?></dd></div>
-                                    <div><dt>Hinweis</dt><dd><?= e((string) ($order['note'] ?: '-')) ?></dd></div>
-                                    <div><dt>Bezahlt</dt><dd><?= ((int) ($order['is_paid'] ?? 0) === 1) ? 'Ja' : 'Nein' ?></dd></div>
-                                </dl>
-                                <?php if ($state['phase'] === 'ordering'): ?>
-                                    <p class="my-order-actions"><a href="?edit_id=<?= (int) $order['id'] ?>">Diese Bestellung bearbeiten/löschen</a></p>
-                                <?php endif; ?>
-                            </div>
-                        </details>
-                    <?php endforeach; ?>
+<?php if ($disabled): ?>
+    <p class="n3-note"><?= icon('calendar') ?><?= e(trim($settings['day_disabled_notice'] ?? '') ?: 'Bestellungen sind heute deaktiviert.') ?></p>
+<?php elseif ($voting): ?>
+    <?php if (!$standings): ?>
+        <p class="n3-note"><?= icon('info') ?>Heute steht kein Lieferant zur Wahl.</p>
+    <?php else: ?>
+        <div class="<?= $hasVoted ? 'results-only' : 'workspace' ?>">
+        <?php if (!$hasVoted): ?>
+            <section class="n3-panel">
+                <div class="n3-task">
+                    <h2 class="n3-heading">Restaurants</h2>
+                    <span class="n3-state"><?= $remaining === 2 ? '2 Stimmen' : ($choices ? 'Noch 1 Stimme' : '1 Stimme') ?></span>
                 </div>
+                <?php if (count($standings) > 1): ?>
+                    <p class="n3-meta vote-rule"><?= $choices ? 'Wähle für deine zweite Stimme eine andere Kategorie.' : 'Pro Kategorie kannst du eine Stimme abgeben.' ?></p>
+                <?php endif; ?>
+                <?php foreach ($groupedSuppliers as $categoryId => $items): ?>
+                    <details class="category" open>
+                        <summary><?= icon('down') ?><span><?= e($items[0]['category_name']) ?></span><span class="n3-meta"><?= count($items) ?></span></summary>
+                        <ul class="n3-list">
+                            <?php foreach ($items as $item): ?>
+                                <li class="candidate">
+                                    <div>
+                                        <h3 class="n3-item"><?= e($item['name']) ?></h3>
+                                        <div class="n3-row n3-meta">
+                                            <?php menu_link($item); ?>
+                                            <span><?= e($rating((int) $item['id'])) ?></span>
+                                        </div>
+                                    </div>
+                                    <?php if (($choices[$categoryId] ?? null) === (int) $item['id']): ?>
+                                        <span class="n3-state" data-tone="success"><?= icon('check') ?>Gewählt</span>
+                                    <?php elseif (!isset($choices[$categoryId])): ?>
+                                        <form method="post">
+                                            <?php post_fields('vote', (int) $item['id'], 'supplier_id'); ?>
+                                            <button class="n3-btn" aria-label="Für <?= e($item['name']) ?> stimmen"><?= icon('check') ?>Abstimmen</button>
+                                        </form>
+                                    <?php endif; ?>
+                                </li>
+                            <?php endforeach; ?>
+                        </ul>
+                    </details>
+                <?php endforeach; ?>
+            </section>
+        <?php endif; ?>
+        <section class="n3-panel n3-stack">
+            <?php if ($hasVoted): ?>
+                <p class="n3-state" data-tone="success"><?= icon('checkcircle') ?><?= count($choices) === 2 ? 'Beide Stimmen abgegeben' : 'Stimme abgegeben' ?></p>
+            <?php else: ?><h2 class="n3-heading">Zwischenstand</h2><?php endif; ?>
+            <table class="n3-data standings" aria-label="Stimmen nach Kategorie und Restaurant">
+                <thead><tr><th scope="col">Kategorie und Restaurant</th><th scope="col" class="n3-number">Stimmen</th></tr></thead>
+                <?php foreach ($standings as $restaurants): ?>
+                    <tbody>
+                        <tr class="category-total">
+                            <th scope="rowgroup"><?= e($restaurants[0]['category_name']) ?></th>
+                            <td class="n3-number"><?= (int) $restaurants[0]['category_votes'] ?></td>
+                        </tr>
+                        <?php foreach ($restaurants as $row): ?>
+                            <tr>
+                                <td>
+                                    <?= e($row['name']) ?>
+                                    <?php if ($winner && $winner['id'] === $row['id']): ?>
+                                        <span class="n3-state" data-tone="success"><?= (int) ($settings['manual_winner_supplier_id'] ?? 0) === (int) $row['id'] ? 'Festgelegt' : 'Vorn' ?></span>
+                                    <?php endif; ?>
+                                    <?php if ($hasVoted): ?>
+                                        <?php if (in_array((int) $row['id'], $choices, true)): ?><span class="n3-state"><?= icon('check') ?>Gewählt</span><?php endif; ?>
+                                        <div class="n3-meta"><?= e($rating((int) $row['id'])) ?></div>
+                                        <?php menu_link($row); ?>
+                                    <?php endif; ?>
+                                </td>
+                                <td class="n3-number"><?= (int) $row['votes'] ?></td>
+                            </tr>
+                        <?php endforeach; ?>
+                    </tbody>
+                <?php endforeach; ?>
+            </table>
+            <?php if (count($voteResults) > 1 && empty($settings['manual_winner_supplier_id'])): ?>
+                <p class="n3-meta">Zuerst gewinnt die Kategorie mit den meisten Stimmen, dann das beliebteste Restaurant darin.</p>
             <?php endif; ?>
-            <?php if (!$orders): ?><p class="muted">Du hast noch keine Bestellung erfasst.</p><?php endif; ?>
-            <p><strong>Gesamt:</strong> <?= number_format((float) $displayTotals['all'], 2, ',', '.') ?> € · <strong>Bar:</strong> <?= number_format((float) $displayTotals['bar'], 2, ',', '.') ?> €<?php if ($state['paypal_enabled']): ?> · <strong>PayPal:</strong> <?= number_format((float) $displayTotals['paypal'], 2, ',', '.') ?> €<?php endif; ?></p>
-            <?php if ($activePaypalLink && $state['paypal_enabled'] && (float) $totals['paypal'] > 0): ?><p><a href="<?= e($activePaypalLink['url']) ?>" target="_blank" rel="noopener">PayPal-Link: <?= e($activePaypalLink['name']) ?></a></p><?php endif; ?>
         </section>
+        </div>
     <?php endif; ?>
-
-    <?php if (!$state['day_disabled'] && $state['phase'] === 'closed' && $winner): ?>
-        <section class="card">
-            <h2>Lieferant bewerten</h2>
-            <?php if (!$hasPlacedOrder): ?>
-                <p class="muted">Bewertung nur möglich, wenn du heute mindestens eine Bestellung abgegeben hast.</p>
-            <?php elseif ($hasRatedWinner): ?>
-                <p class="notice success">Danke! Du hast <strong><?= e((string) $winner['name']) ?></strong> bereits bewertet.</p>
-            <?php else: ?>
-                <p>Wie zufrieden warst du mit <strong><?= e((string) $winner['name']) ?></strong>?</p>
-                <form method="post" class="rating-form">
-                    <input type="hidden" name="action" value="supplier_rating">
-                    <input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>">
-                    <input type="hidden" name="supplier_id" value="<?= (int) $winner['id'] ?>">
-                    <div class="rating-stars">
-                        <?php for ($star = 5; $star >= 1; $star--): ?>
-                            <button type="submit" name="rating" value="<?= $star ?>" class="rating-star-button" aria-label="<?= $star ?> Stern<?= $star === 1 ? '' : 'e' ?>">
-                                <?= str_repeat('★', $star) ?>
-                            </button>
-                        <?php endfor; ?>
+<?php else: ?>
+    <?php if ($winner): ?>
+        <div class="n3-task winner">
+            <div><h2 class="n3-heading"><?= e($winner['name']) ?></h2><p class="n3-meta"><?= e($winner['category_name']) ?></p></div>
+            <?php menu_link($winner); ?>
+        </div>
+    <?php elseif ($ordering): ?>
+        <p class="n3-note" data-tone="warning">Der Lieferant steht noch nicht fest.</p>
+    <?php endif; ?>
+    <div class="workspace">
+        <?php if ($ordering): ?>
+            <div class="n3-stack n3-panel">
+                <form method="post" class="n3-stack n3-form">
+                    <?php post_fields($editOrder ? 'order_update' : 'order_create', (int) ($editOrder['id'] ?? 0), 'order_id'); ?>
+                    <?php order_fields($draft ?: ($editOrder ?? []), $state['paypal_enabled'], false, $fieldErrors); ?>
+                    <div class="n3-actions">
+                        <?php if ($editOrder): ?><a href="/" class="n3-btn">Abbrechen</a><?php endif; ?>
+                        <button class="n3-btn n3-btn--primary"><?= $editOrder ? 'Änderungen speichern' : 'Bestellen' ?></button>
                     </div>
                 </form>
+                <?php if ($editOrder) delete_form('order_delete', (int) $editOrder['id'], 'Bestellung „' . $editOrder['dish_name'] . '“ endgültig löschen?', 'Bestellung löschen'); ?>
+            </div>
+        <?php endif; ?>
+        <section class="n3-panel n3-stack">
+            <h2 class="n3-heading" <?= $message && $ordering ? 'tabindex="-1" data-result' : '' ?>>Meine Bestellungen</h2>
+            <?php if (!$orders): ?><p class="n3-meta"><?= $ordering ? 'Du hast heute noch nichts bestellt.' : 'Du hast heute nichts bestellt.' ?></p><?php endif; ?>
+            <?php foreach ($orders as $order): ?>
+                <details class="entry">
+                    <summary><?= icon('down') ?><span><?= e($order['dish_name']) ?></span><span class="n3-number"><?= money((float) $order['price']) ?></span></summary>
+                    <dl class="facts">
+                        <?php foreach (['nickname' => 'Name', 'dish_no' => 'Nr.', 'dish_size' => 'Größe', 'note' => 'Bemerkung'] as $key => $label): ?>
+                            <?php if ($order[$key] !== ''): ?><div><dt><?= $label ?></dt><dd><?= e($order[$key]) ?></dd></div><?php endif; ?>
+                        <?php endforeach; ?>
+                        <div><dt>Zahlung</dt><dd><?= $order['payment_method'] === 'bar' ? 'Bar' : 'PayPal' ?></dd></div>
+                        <div><dt>Status</dt><dd><span class="n3-state" data-tone="<?= $order['is_paid'] ? 'success' : 'warning' ?>"><?= $order['is_paid'] ? 'Bezahlt' : 'Offen' ?></span></dd></div>
+                    </dl>
+                    <?php if ($ordering && ($editOrder['id'] ?? null) !== $order['id']): ?>
+                        <a class="text-link" href="?edit_id=<?= (int) $order['id'] ?>"><?= icon('edit') ?>Bearbeiten oder löschen</a>
+                    <?php endif; ?>
+                </details>
+            <?php endforeach; ?>
+            <?php if ($orders) totals($displayTotals, $state['paypal_enabled']); ?>
+            <?php if ($activePaypalLink && $totals['paypal'] > 0): ?>
+                <a class="n3-btn" href="<?= e($activePaypalLink['url']) ?>" target="_blank" rel="noopener">PayPal · <?= e($activePaypalLink['name']) ?><?= icon('arrow') ?></a>
             <?php endif; ?>
         </section>
-    <?php endif; ?>
-    <section id="datenschutz" class="card privacy-card">
-        <h2>Datenschutzhinweis</h2>
-        <p>Die hier eingetragenen Daten können nur von den Stammtisch-/Eventverantwortlichen eingesehen werden. Diese Daten löschen sich täglich um <?= e($dailyResetTime) ?> Uhr.</p>
-    </section>
-
-    <div class="admin-link-bottom">
-        <a href="/admin" class="admin-link-button">Adminbereich</a>
+        <?php if (!$ordering && $winner && $hasPlacedOrder): ?>
+            <section class="n3-panel n3-stack">
+                <?php if ($hasRatedWinner): ?>
+                    <p class="n3-state" data-tone="success"><?= icon('checkcircle') ?>Lieferant bewertet</p>
+                <?php else: ?>
+                    <h2 class="n3-heading">Lieferant bewerten</h2>
+                    <form method="post" class="n3-row stars">
+                        <?php post_fields('supplier_rating', (int) $winner['id'], 'supplier_id'); ?>
+                        <?php for ($star = 1; $star <= 5; $star++): ?>
+                            <button class="n3-btn" name="rating" value="<?= $star ?>" aria-label="<?= $star ?> <?= $star === 1 ? 'Stern' : 'Sterne' ?>"><?= $star ?><svg class="n3-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 15 9 22 9.5 16.5 14.5 18 22 12 18 6 22 7.5 14.5 2 9.5 9 9Z"/></svg></button>
+                        <?php endfor; ?>
+                    </form>
+                <?php endif; ?>
+            </section>
+        <?php endif; ?>
     </div>
-</main>
-</body>
-</html>
+<?php endif; ?>
+<footer class="n3-meta" id="datenschutz">
+    <strong>Datenschutz</strong>
+    <p>Nur du und die Verantwortlichen sehen deine Bestellungen. Beim ersten Seitenaufruf ab <?= e($dailyResetTime) ?> Uhr werden die Stimmen und Bestellungen des Tages gelöscht. Das gilt auch, wenn die Seite erst am nächsten Tag wieder aufgerufen wird. Bewertungen bleiben erhalten. Änderungen durch die Verwaltung können sieben Tage im Protokoll stehen.</p>
+</footer>
+<?php page_end(); ?>

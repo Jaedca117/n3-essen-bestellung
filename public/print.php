@@ -23,31 +23,83 @@ if (!isset($_SESSION['admin_id'])) {
     exit;
 }
 
+$currentAdmin = $repo->findAdminById((int) $_SESSION['admin_id']);
+if (!$currentAdmin) {
+    header('Location: /admin');
+    exit;
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && (($_POST['action'] ?? '') === 'toggle_paid_print')) {
     if (verify_csrf_token($_POST['csrf'] ?? null)) {
         $orderId = (int) ($_POST['id'] ?? 0);
         if ($orderId > 0 && $repo->findOrderById($orderId)) {
             $repo->setOrderPaidStatus($orderId, isset($_POST['is_paid']));
+            $_SESSION['paid_order_id'] = $orderId;
+        } else {
+            $_SESSION['print_error'] = 'Diese Bestellung ist nicht mehr vorhanden.';
         }
+    } else {
+        $_SESSION['print_error'] = 'Der Zahlungsstatus wurde nicht gespeichert. Versuche es erneut.';
     }
     header('Location: /print');
     exit;
 }
 
+$paidOrder = $_SESSION['paid_order_id'] ?? null;
+$printError = $_SESSION['print_error'] ?? null;
+unset($_SESSION['paid_order_id'], $_SESSION['print_error']);
 $winner = $service->winner($settings);
 $orders = $repo->orders();
 $totals = $repo->orderTotals();
+
+page_start($config, 'Druckansicht', 'print', admin_sections($currentAdmin['role'] === 'admin'), $currentAdmin);
 ?>
-<!doctype html>
-<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Druckansicht</title><link rel="stylesheet" href="style.css"></head>
-<body><main class="container"><p class="noprint"><a href="/admin">Zurück</a></p><h1>Druckansicht <?= e((new DateTimeImmutable('now'))->format('d.m.Y')) ?></h1>
-<p><strong>Gewinner:</strong> <?= e((string) ($winner['category_name'] ?? 'Noch kein Gewinner')) ?></p>
-<?php if ($winner): ?><p><?= e((string) $winner['name']) ?> - <strong>Speisekarte:</strong> <?= e((string) $winner['menu_url']) ?></p><?php endif; ?>
-<?php if (!empty($winner['order_method'])): ?><p><strong>Bestellverfahren:</strong> <?= nl2br(e((string) $winner['order_method'])) ?></p><?php endif; ?>
-<?php if (!empty($settings['daily_note'])): ?><p><strong>Tageshinweis:</strong> <?= e((string) $settings['daily_note']) ?></p><?php endif; ?>
-<table><thead><tr><th>Name</th><th>Nr</th><th>Gericht</th><th>Größe</th><th>Preis</th><th>Zahlung</th><th>Notiz</th><th class="paid-cell">Bezahlt</th></tr></thead><tbody>
-<?php foreach ($orders as $o): ?><tr><td><?= e((string) $o['nickname']) ?></td><td><?= e((string) $o['dish_no']) ?></td><td><?= e((string) $o['dish_name']) ?></td><td><?= e((string) ($o['dish_size'] ?: '-')) ?></td><td><?= number_format((float) $o['price'], 2, ',', '.') ?> €</td><td><?= e((string) strtoupper((string) $o['payment_method'])) ?></td><td><?= e((string) ($o['note'] ?: '-')) ?></td><td class="paid-cell"><form method="post" class="paid-toggle-form"><input type="hidden" name="action" value="toggle_paid_print"><input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>"><input type="hidden" name="id" value="<?= (int) $o['id'] ?>"><input class="paid-checkbox" type="checkbox" name="is_paid" value="1" aria-label="Bezahlt von <?= e((string) $o['nickname']) ?>" <?= ((int) ($o['is_paid'] ?? 0) === 1) ? 'checked' : '' ?> onchange="this.form.submit()"></form></td></tr><?php endforeach; ?>
-</tbody></table>
-<p><strong>Summe Gesamt:</strong> <?= number_format((float) $totals['all'], 2, ',', '.') ?> €</p>
-<p><strong>Summe Bar:</strong> <?= number_format((float) $totals['bar'], 2, ',', '.') ?> € · <strong>Summe PayPal:</strong> <?= number_format((float) $totals['paypal'], 2, ',', '.') ?> €</p>
-</main></body></html>
+<div class="n3-task">
+    <h1 class="n3-title">Druckansicht · <?= date('d.m.Y') ?></h1>
+    <button class="n3-btn n3-btn--primary" data-print hidden>Drucken</button>
+</div>
+<?php feedback($printError, $paidOrder ? 'Zahlungsstatus gespeichert.' : null); ?>
+<?php if ($winner): ?>
+    <section class="n3-stack">
+        <h2 class="n3-heading"><?= e($winner['name']) ?> · <?= e($winner['category_name']) ?></h2>
+        <?php if ($winner['menu_url']): ?><a class="text-link" href="<?= e($winner['menu_url']) ?>" target="_blank" rel="noopener">Speisekarte<span class="print-only"> <?= e($winner['menu_url']) ?></span></a><?php endif; ?>
+        <?php if ($winner['order_method']): ?><p><strong>Bestellverfahren</strong><br><?= nl2br(e($winner['order_method'])) ?></p><?php endif; ?>
+    </section>
+<?php else: ?><p class="n3-note">Noch kein Gewinner.</p><?php endif; ?>
+<?php if (!empty($settings['daily_note'])): ?><p class="n3-note"><?= icon('info') ?><?= e($settings['daily_note']) ?></p><?php endif; ?>
+<?php if (!$orders): ?>
+    <p class="n3-meta">Es liegen keine Bestellungen vor.</p>
+<?php else: ?>
+    <div class="n3-panel print-list">
+        <table class="n3-data responsive">
+            <thead>
+                <tr><th>Name</th><th>Nr.</th><th>Gericht</th><th>Größe</th><th class="n3-number">Preis</th><th>Zahlung</th><th>Bemerkung</th><th>Bezahlt</th></tr>
+            </thead>
+            <tbody>
+            <?php foreach ($orders as $order): ?>
+                <tr>
+                    <td data-label="Name"><?= e($order['nickname']) ?></td>
+                    <td data-label="Nr."><?= e($order['dish_no']) ?></td>
+                    <td data-label="Gericht"><?= e($order['dish_name']) ?></td>
+                    <td data-label="Größe"><?= e($order['dish_size']) ?></td>
+                    <td data-label="Preis" class="n3-number"><?= money((float) $order['price']) ?></td>
+                    <td data-label="Zahlung"><?= $order['payment_method'] === 'bar' ? 'Bar' : 'PayPal' ?></td>
+                    <td data-label="Bemerkung"><?= e($order['note']) ?></td>
+                    <td data-label="Bezahlt">
+                        <form method="post" class="paid">
+                            <?php post_fields('toggle_paid_print', (int) $order['id']); ?>
+                            <label class="n3-check">
+                                <input type="checkbox" name="is_paid" value="1" <?= $paidOrder === (int) $order['id'] ? 'autofocus' : '' ?> <?= $order['is_paid'] ? 'checked' : '' ?>
+                                       aria-label="<?= e($order['nickname'] . ' · ' . $order['dish_name']) ?> bezahlt">
+                            </label>
+                            <noscript><button class="n3-btn">Speichern</button></noscript>
+                        </form>
+                    </td>
+                </tr>
+            <?php endforeach; ?>
+            </tbody>
+        </table>
+    </div>
+    <?php totals($totals, true); ?>
+<?php endif; ?>
+<?php page_end(); ?>

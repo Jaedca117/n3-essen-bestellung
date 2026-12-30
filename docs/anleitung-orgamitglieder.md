@@ -42,15 +42,9 @@ Empfohlener Ablauf:
 
 ## 6) Tagesreset verstehen
 
-Das Tool führt den Reset automatisch beim nächsten Seitenaufruf nach Erreichen der konfigurierten Reset-Zeit aus.
+Standardmäßig löscht die Anwendung beim ersten Seitenaufruf ab **23:00 Uhr** die Stimmen, Bestellungen und die manuelle Gewinnerauswahl. Der Tageshinweis wird nur gelöscht, wenn du das eingestellt hast. Bewertungen bleiben erhalten.
 
-Beim Reset werden i. d. R. zurückgesetzt:
-- Stimmen,
-- Bestellungen,
-- Tagesstatus.
-
-Wichtig:
-- Wenn nach der Reset-Zeit niemand die Seite aufruft, erfolgt der Reset erst beim nächsten Aufruf.
+Öffnet niemand die Seite am Abend, werden die Daten vom Vortag beim nächsten Aufruf bereinigt. Der nächste Abendtermin bleibt bestehen. Admins können die Uhrzeit unter **Einstellungen** ändern.
 
 ## 7) Sicherheit & Betrieb
 

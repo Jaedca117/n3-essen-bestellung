@@ -117,7 +117,7 @@ CREATE TABLE IF NOT EXISTS `n3_essen_rate_limits` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 INSERT INTO `n3_essen_settings` (`setting_key`, `setting_value`) VALUES
-('daily_reset_time', '10:30:00'),
+('daily_reset_time', '23:00:00'),
 ('voting_end_time_monday', '16:00'),
 ('voting_end_time_tuesday', '16:00'),
 ('voting_end_time_wednesday', '16:00'),
